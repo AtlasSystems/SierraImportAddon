@@ -4,6 +4,12 @@ This addon imports ILS data from Sierra's Items API for transactions that are in
 
 ## Changelog
 
+- `v1.4.0`
+  - The addon now checks every item on a bib. Sierra returns items 50 at a time, and previous versions checked only the first 50, so boxes after them were never found.
+  - Volume matching now ignores capitalization. For example, "Box 166" on the transaction matches "box 166" in Sierra.
+  - Bib IDs that end in Sierra's check digit now work, for example `b217591498` for record 21759149. If the last digit is a valid check digit, the addon searches without it first. If that finds no matching item, the addon searches again with every digit, so a record number whose last digit only looks like a check digit still works.
+  - If a request to the Sierra Items API fails, the transaction now goes to the error queue with a note that says the request failed. Previous versions added the note "No Sierra records were returned" instead. If the second search for a bib ID with a check digit fails, the addon logs a warning and keeps the result of the first search.
+
 - `v1.3.0`
   - Added option to import the matched Sierra item's location into a configurable Transaction field via the new `LocationDestinationField` and `LocationValueType` settings.
   - Fixed a typo in the `VolumeSourceFieldRegularExpression` guard that prevented the configured regex from ever being applied. Sites with a non-empty regex (including the shipped default) will now see the regex used during volume matching.
@@ -135,3 +141,4 @@ The addon will route transactions into the error queue for any of the following 
 - The API request failed
 - The API request returned 0 matching results
 - The API request returned more than 1 matching result
+- The bib has more than 5,000 items in Sierra
