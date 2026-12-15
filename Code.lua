@@ -193,7 +193,12 @@ local Base64Converter = SierraApi.Types["System.Reflection.Assembly"].LoadFile(A
 SierraApi.UrlSuffixes = {}
 SierraApi.UrlSuffixes.Token = "/token"
 SierraApi.UrlSuffixes.ItemsQueryItemFields = "?fields=default,fixedFields,varFields"
-SierraApi.UrlSuffixes.ItemsBibIds = "/items?bibIds=%s&fields=default,fixedFields,varFields"
+SierraApi.UrlSuffixes.ItemsBibIds = "/items?bibIds=%s&fields=default,fixedFields,varFields&limit=%d&offset=%d"
+
+-- Items per request. GetItems explains the paging.
+SierraApi.ItemsPageSize = 50
+-- Stops the paging loop if a server never returns a short page.
+SierraApi.MaxItemsPages = 100
 
 
 SierraApi.ApiEndpoints = {
@@ -346,7 +351,7 @@ function SierraApi:GetAccessTokenResponse (clientKey, clientSecret)
     return parsedAuthResult 
 end
 
-function SierraApi:GetItems (bibId, volume, exact)
+function SierraApi:GetItems (bibId, volume, exact, maxMatches)
     --[[
         Uses Sierra's /items API to get all of
         the items that match the specified bibId
@@ -358,13 +363,15 @@ function SierraApi:GetItems (bibId, volume, exact)
         or not to match the string exactly.
 
         Note:
-            This method will check each item that was
-            returned for the specified bibId to see if
-            that item has a volume and if the volume is
-            1) a substring of the given volume if exact
-            is false to support sites that have volume
-            information concatenated with other information,
-            or 2) an exact trimmed string.
+            ItemMatchesVolume decides if each item matches.
+
+            Sierra returns items in pages, so this method
+            requests pages until it has every item on the bib.
+            If any request fails, it raises an error instead of
+            matching against only part of the bib's items.
+
+            maxMatches is optional. If given, paging stops as soon
+            as that many items match.
     ]]
 
     if (not type(bibId) == "string") or bibId == "" then
@@ -375,7 +382,47 @@ function SierraApi:GetItems (bibId, volume, exact)
     SierraApi.Log:DebugFormat("Item bibId : \"{0}\"", bibId)
     SierraApi.Log:DebugFormat("Item volume: \"{0}\"", volume)
 
-    local queryUrl = self.ApiUrl .. string.format(SierraApi.UrlSuffixes.ItemsBibIds, bibId)
+    local matchingItems = {};
+
+    for offset = 0, (SierraApi.MaxItemsPages - 1) * SierraApi.ItemsPageSize, SierraApi.ItemsPageSize do
+        local entries = self:GetItemsPage(bibId, offset)
+
+        for i_entry, v_entry in ipairs(entries) do
+            if SierraApi:ItemMatchesVolume(v_entry, volume, exact) then
+                table.insert(matchingItems, v_entry)
+            end
+        end
+
+        if #entries < SierraApi.ItemsPageSize then
+            SierraApi.Log:DebugFormat("Checked all {0} Sierra items for bibId {1}.", offset + #entries, bibId)
+            return matchingItems
+        end
+
+        if maxMatches and #matchingItems >= maxMatches then
+            SierraApi.Log:DebugFormat("Found {0} matching items in the first {1} Sierra items for bibId {2}. Stopped paging.",
+                #matchingItems, offset + #entries, bibId)
+            return matchingItems
+        end
+    end
+
+    error({ Message = string.format(
+        "Bib %s has more than %d Sierra items. The addon stopped before it checked all of them.",
+        bibId, SierraApi.ItemsPageSize * SierraApi.MaxItemsPages) })
+end
+
+
+function SierraApi:GetItemsPage (bibId, offset)
+    --[[
+        Requests one page of a bib's items from Sierra's
+        /items API and returns the page's entries.
+
+        A "not found" response means there are no items at
+        this offset, so it returns an empty list. Any other
+        failure raises an error.
+    ]]
+
+    local queryUrl = self.ApiUrl .. string.format(
+        SierraApi.UrlSuffixes.ItemsBibIds, bibId, SierraApi.ItemsPageSize, offset)
 
     SierraApi.Log:DebugFormat("Getting item data using API url: {0}", queryUrl)
 
@@ -386,43 +433,76 @@ function SierraApi:GetItems (bibId, volume, exact)
 
     webClient:Dispose();
 
-    local matchingItems = {};
-
     if not querySucceeded then
-        SierraApi.Log:ErrorFormat("Unsuccessful Items API call using url: {0}", queryUrl);
-        local errorMessage = SierraApi:HandleUploadError(queryResult);
-        SierraApi.Log:Debug(errorMessage);
-    else
-        SierraApi.Log:DebugFormat("Sierra Items API Response: {0}", queryResult)
-        local parsedResult = JsonParser:ParseJSON(queryResult)
-
-        for i_entry, v_entry in ipairs(parsedResult.entries or {}) do
-            -- i_entry == index
-            -- v_entry == value
-
-            local entryId = v_entry.id or ""
-            local v_volume = SierraApi:GetVarFieldValue(v_entry, "v")
-
-            if not IsNilOrBlank(v_volume) and not IsNilOrBlank(volume) then
-                if exact then
-                    if Utility.Trim(volume) == Utility.Trim(v_volume) then
-                        SierraApi.Log:DebugFormat("Sierra item record \"{0}\" matches specified bibId and volume (exact).", entryId);
-                        table.insert(matchingItems, v_entry)
-                    end
-                else
-                    if string.find(volume, v_volume, 1, true) then
-                        SierraApi.Log:DebugFormat("Sierra item record \"{0}\" matches specified bibId and volume (substring).", entryId);
-                        table.insert(matchingItems, v_entry)
-                    end
-                end
-            elseif IsNilOrBlank(volume) and IsNilOrBlank(v_volume) then
-                SierraApi.Log:DebugFormat("Sierra item record \"{0}\" matches specified bibId.", entryId);
-                table.insert(matchingItems, v_entry);
-            end
+        local statusCode = SierraApi:GetHttpStatusCode(queryResult)
+        if statusCode == 404 then
+            SierraApi.Log:DebugFormat("Sierra returned \"not found\" for url: {0}. Treating it as no items.", queryUrl)
+            return {}
         end
+
+        SierraApi.Log:ErrorFormat("Unsuccessful Items API call (HTTP status: {0}) using url: {1}", tostring(statusCode or "none"), queryUrl);
+        local errorMessage = SierraApi:HandleUploadError(queryResult);
+        error({ Message = "The request to the Sierra Items API failed. " .. tostring(errorMessage) })
     end
 
-    return matchingItems;
+    SierraApi.Log:DebugFormat("Sierra Items API Response: {0}", queryResult)
+    local parsedResult = JsonParser:ParseJSON(queryResult)
+
+    return parsedResult.entries or {}
+end
+
+
+function SierraApi:ItemMatchesVolume (itemRecord, volume, exact)
+    --[[
+        Returns true if the Sierra item's volume (varField "v")
+        matches the transaction's volume. The comparison
+        ignores capitalization, so "Box 166" matches "box 166".
+    ]]
+
+    local entryId = itemRecord.id or ""
+    local itemVolume = SierraApi:GetVarFieldValue(itemRecord, "v")
+
+    if not IsNilOrBlank(itemVolume) and not IsNilOrBlank(volume) then
+        if exact then
+            if Utility.Trim(volume):lower() == Utility.Trim(itemVolume):lower() then
+                SierraApi.Log:DebugFormat("Sierra item record \"{0}\" matches specified bibId and volume (exact).", entryId);
+                return true
+            end
+        elseif FindVolume(volume, itemVolume) then
+            SierraApi.Log:DebugFormat("Sierra item record \"{0}\" matches specified bibId and volume (substring).", entryId);
+            return true
+        end
+    elseif IsNilOrBlank(volume) and IsNilOrBlank(itemVolume) then
+        SierraApi.Log:DebugFormat("Sierra item record \"{0}\" matches specified bibId.", entryId);
+        return true
+    end
+
+    return false
+end
+
+
+function SierraApi:GetHttpStatusCode (returnedError)
+    --[[
+        Returns the HTTP status code of a failed WebClient
+        request as a number, or nil if the error has no
+        HTTP response. Like HandleUploadError, it checks every
+        inner exception for the web response.
+    ]]
+
+    local success, statusCode = pcall(function()
+        local exception = returnedError.InnerException
+        while exception do
+            local response = exception.Response
+            if response and response ~= "Response" then
+                return SierraApi.Types["Convert"].ToInt32(response.StatusCode)
+            end
+            exception = exception.InnerException
+        end
+    end)
+
+    if success then
+        return statusCode
+    end
 end
 
 function SierraApi:GetVarFieldValue (itemRecord, varField, subField)
@@ -446,9 +526,6 @@ function SierraApi:GetVarFieldValue (itemRecord, varField, subField)
 
     elseif not itemRecord then
         error({ Message = "Sierra item record cannot be nil or false" })
-
-    elseif not itemRecord.varFields then
-        error({ Message =  "Sierra item record does not contain varFields" })
 
     end
 
@@ -846,11 +923,10 @@ function HandleRequests ()
 
     local success, result = pcall(
         function()
-            local fieldFetchSuccess, transactionBibId, transactionVolume = pcall(
+            local fieldFetchSuccess, bibIdCandidates, transactionVolume = pcall(
                 function()
                     Log:DebugFormat("Getting BibID from transaction.{0}", Settings.BibIdSourceField)
-                    local transactionBibId = GetFieldValue("Transaction", Settings.BibIdSourceField)
-                    transactionBibId = transactionBibId:gsub("%D", "")
+                    local bibIdCandidates = GetBibIdCandidates(GetFieldValue("Transaction", Settings.BibIdSourceField))
                     local transactionVolume = GetFieldValue("Transaction", Settings.VolumeSourceField);
                     if regex ~= nil and not IsNilOrBlank(transactionVolume) then
                         local match = regex:Match(transactionVolume);
@@ -862,7 +938,7 @@ function HandleRequests ()
                         Log:DebugFormat("Getting volume source field {0}", Settings.VolumeSourceField)
                         transactionVolume = transactionVolume;
                     end
-                    return transactionBibId, transactionVolume
+                    return bibIdCandidates, transactionVolume
                 end
             )
 
@@ -871,11 +947,30 @@ function HandleRequests ()
                 error({ Message = "Error fetching BibID and Volume fields from the Transactions table." })
             end
 
-            Log:DebugFormat("BibID : {0}", transactionBibId)
             Log:DebugFormat("Volume: {0}", transactionVolume)
-            Log:Info("Searching for Sierra records.")
 
-            local sierraRecords = sierraApi:GetItems(transactionBibId, transactionVolume, Settings.ExactSearch)
+            local sierraRecords = {}
+            for i_candidate, bibIdCandidate in ipairs(bibIdCandidates) do
+                Log:InfoFormat("Transaction {0}: searching Sierra with BibID {1}", tn, bibIdCandidate)
+                -- Two matches are enough to know the result is "too many".
+                local searchSucceeded, searchResult = pcall(function()
+                    return sierraApi:GetItems(bibIdCandidate, transactionVolume, Settings.ExactSearch, 2)
+                end)
+
+                if searchSucceeded then
+                    sierraRecords = searchResult
+                elseif i_candidate == 1 then
+                    error(searchResult)
+                else
+                    -- The first search worked, so keep its "no records" result for staff.
+                    Log:WarnFormat("Transaction {0}: the search with BibID {1} failed. {2}",
+                        tn, bibIdCandidate, searchResult.Message or tostring(searchResult))
+                end
+
+                if #sierraRecords > 0 then
+                    break
+                end
+            end
 
             if #sierraRecords <= 0 then
                 error({ Message = "No Sierra records were returned for the specified bibId and volume" })
@@ -888,8 +983,7 @@ function HandleRequests ()
             local sierraRecordVolume = SierraApi:GetVarFieldValue(sierraRecord, "v")
 
             if Settings.CleanUpVolumeSourceField then
-                local volStartIndex, volEndIndex = 
-                    transactionVolume:find(sierraRecordVolume, 1, true)
+                local volStartIndex, volEndIndex = FindVolume(transactionVolume, sierraRecordVolume)
 
                 local nextTransactionVol = 
                     transactionVolume:sub(1, volStartIndex - 1) ..
@@ -968,6 +1062,70 @@ function IsNilOrBlank(value)
 	else
 		return false;
 	end
+end
+
+function FindVolume(transactionVolume, itemVolume)
+    --[[
+        Returns the start and end positions of the Sierra item's
+        volume inside the transaction's volume, ignoring
+        capitalization. Returns nil if it is not found.
+    ]]
+
+    return transactionVolume:lower():find(itemVolume:lower(), 1, true)
+end
+
+function GetSierraCheckDigit(recordDigits)
+    --[[
+        Calculates Sierra's check digit for a record number.
+        Weights start at 2 on the rightmost digit and go up by 1
+        to the left. The check digit is the weighted sum modulo 11,
+        and a remainder of 10 is written as "x".
+    ]]
+
+    local sum = 0
+    local weight = 2
+    for i = #recordDigits, 1, -1 do
+        sum = sum + tonumber(recordDigits:sub(i, i)) * weight
+        weight = weight + 1
+    end
+
+    local remainder = sum % 11
+    if remainder == 10 then
+        return "x"
+    end
+    return tostring(remainder)
+end
+
+function GetBibIdCandidates(rawBibId)
+    --[[
+        Returns the record numbers to search Sierra with, in order.
+        Sierra's API needs the record number without the "b" and
+        without the check digit.
+
+        If the value ends in a valid check digit, the first candidate
+        drops it and the second keeps every digit. This protects a real
+        record number whose last digit only looks like a check digit.
+    ]]
+
+    local value = Utility.Trim(rawBibId):lower()
+    local digits = (value:gsub("%D", ""))
+
+    if value:sub(-1) == "x" then
+        -- Record numbers have no letters, so an "x" is always a check digit.
+        Log:DebugFormat("BibID \"{0}\" ends in check digit \"x\". Using {1}.", rawBibId, digits)
+        return { digits }
+    end
+
+    if #digits >= 2 then
+        local recordDigits = digits:sub(1, -2)
+        if GetSierraCheckDigit(recordDigits) == digits:sub(-1) then
+            Log:DebugFormat("BibID \"{0}\" may end in a check digit. Trying {1}, then {2}.", rawBibId, recordDigits, digits)
+            return { recordDigits, digits }
+        end
+    end
+
+    Log:DebugFormat("BibID \"{0}\" has no check digit. Using {1}.", rawBibId, digits)
+    return { digits }
 end
 
 function TraverseError(err)
