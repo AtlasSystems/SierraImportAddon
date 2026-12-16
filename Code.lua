@@ -372,6 +372,9 @@ function SierraApi:GetItems (bibId, volume, exact, maxMatches)
 
             maxMatches is optional. If given, paging stops as soon
             as that many items match.
+
+            Also returns the number of Sierra items it checked.
+            0 means Sierra has no items for the bibId.
     ]]
 
     if (not type(bibId) == "string") or bibId == "" then
@@ -386,6 +389,7 @@ function SierraApi:GetItems (bibId, volume, exact, maxMatches)
 
     for offset = 0, (SierraApi.MaxItemsPages - 1) * SierraApi.ItemsPageSize, SierraApi.ItemsPageSize do
         local entries = self:GetItemsPage(bibId, offset)
+        local checkedCount = offset + #entries
 
         for i_entry, v_entry in ipairs(entries) do
             if SierraApi:ItemMatchesVolume(v_entry, volume, exact) then
@@ -394,14 +398,14 @@ function SierraApi:GetItems (bibId, volume, exact, maxMatches)
         end
 
         if #entries < SierraApi.ItemsPageSize then
-            SierraApi.Log:DebugFormat("Checked all {0} Sierra items for bibId {1}.", offset + #entries, bibId)
-            return matchingItems
+            SierraApi.Log:DebugFormat("Checked all {0} Sierra items for bibId {1}.", checkedCount, bibId)
+            return matchingItems, checkedCount
         end
 
         if maxMatches and #matchingItems >= maxMatches then
             SierraApi.Log:DebugFormat("Found {0} matching items in the first {1} Sierra items for bibId {2}. Stopped paging.",
-                #matchingItems, offset + #entries, bibId)
-            return matchingItems
+                #matchingItems, checkedCount, bibId)
+            return matchingItems, checkedCount
         end
     end
 
@@ -952,22 +956,13 @@ function HandleRequests ()
             local sierraRecords = {}
             for i_candidate, bibIdCandidate in ipairs(bibIdCandidates) do
                 Log:InfoFormat("Transaction {0}: searching Sierra with BibID {1}", tn, bibIdCandidate)
+                local itemCount
                 -- Two matches are enough to know the result is "too many".
-                local searchSucceeded, searchResult = pcall(function()
-                    return sierraApi:GetItems(bibIdCandidate, transactionVolume, Settings.ExactSearch, 2)
-                end)
+                sierraRecords, itemCount = sierraApi:GetItems(bibIdCandidate, transactionVolume, Settings.ExactSearch, 2)
 
-                if searchSucceeded then
-                    sierraRecords = searchResult
-                elseif i_candidate == 1 then
-                    error(searchResult)
-                else
-                    -- The first search worked, so keep its "no records" result for staff.
-                    Log:WarnFormat("Transaction {0}: the search with BibID {1} failed. {2}",
-                        tn, bibIdCandidate, searchResult.Message or tostring(searchResult))
-                end
-
-                if #sierraRecords > 0 then
+                -- Try the next candidate only if Sierra has no items for this one.
+                -- If this bib has items, a match on a different bib would be wrong.
+                if itemCount > 0 then
                     break
                 end
             end
@@ -1103,8 +1098,9 @@ function GetBibIdCandidates(rawBibId)
         without the check digit.
 
         If the value ends in a valid check digit, the first candidate
-        drops it and the second keeps every digit. This protects a real
-        record number whose last digit only looks like a check digit.
+        keeps every digit and the second drops the last one. A real
+        record number whose last digit only looks like a check digit
+        is then searched as it is first.
     ]]
 
     local value = Utility.Trim(rawBibId):lower()
@@ -1119,8 +1115,8 @@ function GetBibIdCandidates(rawBibId)
     if #digits >= 2 then
         local recordDigits = digits:sub(1, -2)
         if GetSierraCheckDigit(recordDigits) == digits:sub(-1) then
-            Log:DebugFormat("BibID \"{0}\" may end in a check digit. Trying {1}, then {2}.", rawBibId, recordDigits, digits)
-            return { recordDigits, digits }
+            Log:DebugFormat("BibID \"{0}\" may end in a check digit. Trying {1}, then {2}.", rawBibId, digits, recordDigits)
+            return { digits, recordDigits }
         end
     end
 
