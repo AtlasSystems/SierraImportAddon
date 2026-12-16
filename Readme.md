@@ -7,7 +7,7 @@ This addon imports ILS data from Sierra's Items API for transactions that are in
 - `v1.4.0`
   - The addon now checks every item on a bib. Sierra returns items 50 at a time, and previous versions checked only the first 50, so boxes after them were never found.
   - Volume matching now ignores capitalization. For example, "Box 166" on the transaction matches "box 166" in Sierra.
-  - Bib IDs that end in Sierra's check digit now work, for example `b217591498` for record 21759149. If the last digit is a valid check digit, the addon searches with every digit first. If Sierra has no items for that number, the addon searches again without the last digit. If Sierra has items for the full number, the addon uses only that bib, so a record number whose last digit only looks like a check digit is never matched to a different bib.
+  - Bib IDs that end in Sierra's check digit now work, for example `b217591498` for record 21759149. If the last digit is a valid check digit, the addon searches with every digit first. If Sierra has no items for that number and no bib with that number, the addon searches again without the last digit. A record number whose last digit only looks like a check digit is therefore never matched to a different bib. Checking for the bib needs an API key that can read bibs. If the key can't, the addon logs a warning and searches without the last digit.
   - If a request to the Sierra Items API fails, the transaction now goes to the error queue with a note that says the request failed. Previous versions added the note "No Sierra records were returned" instead.
 
 - `v1.3.0`
@@ -49,7 +49,7 @@ Base URL for the Sierra API. The value of this setting is required.
 
 ### ClientKey
 
-Client Key used for authorization for the Sierra API. The value of this setting is required.
+Client Key used for authorization for the Sierra API. The value of this setting is required. The key needs permission to read items. Permission to read bibs is also recommended, so the addon can safely handle BibIDs that end in a check digit.
 
 ### ClientSecret
 

@@ -194,6 +194,7 @@ SierraApi.UrlSuffixes = {}
 SierraApi.UrlSuffixes.Token = "/token"
 SierraApi.UrlSuffixes.ItemsQueryItemFields = "?fields=default,fixedFields,varFields"
 SierraApi.UrlSuffixes.ItemsBibIds = "/items?bibIds=%s&fields=default,fixedFields,varFields&limit=%d&offset=%d"
+SierraApi.UrlSuffixes.Bib = "/bibs/%s?fields=id"
 
 -- Items per request. GetItems explains the paging.
 SierraApi.ItemsPageSize = 50
@@ -456,6 +457,42 @@ function SierraApi:GetItemsPage (bibId, offset)
 end
 
 
+function SierraApi:BibExists (bibId)
+    --[[
+        Returns true if Sierra has a bib record with this
+        number, and false if Sierra answers "not found".
+
+        If Sierra gives any other answer, for example because
+        the API key cannot read bibs, it logs a warning and
+        returns false.
+    ]]
+
+    local queryUrl = self.ApiUrl .. string.format(SierraApi.UrlSuffixes.Bib, bibId)
+
+    SierraApi.Log:DebugFormat("Checking if the bib exists using API url: {0}", queryUrl)
+
+    local webClient = self:BuildItemsWebClient();
+    local querySucceeded, queryResult = pcall(function()
+        return webClient:DownloadString(queryUrl)
+    end)
+
+    webClient:Dispose();
+
+    if querySucceeded then
+        return true
+    end
+
+    local statusCode = SierraApi:GetHttpStatusCode(queryResult)
+    if statusCode ~= 404 then
+        SierraApi.Log:WarnFormat(
+            "Could not check if bib {0} exists in Sierra (HTTP status: {1}). The API key may not have permission to read bibs. {2}",
+            bibId, tostring(statusCode or "none"), tostring(SierraApi:HandleUploadError(queryResult)))
+    end
+
+    return false
+end
+
+
 function SierraApi:ItemMatchesVolume (itemRecord, volume, exact)
     --[[
         Returns true if the Sierra item's volume (varField "v")
@@ -691,7 +728,7 @@ end
 function SierraApi:BuildItemsWebClient ()
     --[[
         Builds a WebClient that has headers which are needed
-        for the items API of the Sierra API.
+        for the items and bibs APIs of the Sierra API.
     ]]
 
     if not (type(self.AccessToken) == "string") or self.AccessToken == "" then
@@ -960,9 +997,15 @@ function HandleRequests ()
                 -- Two matches are enough to know the result is "too many".
                 sierraRecords, itemCount = sierraApi:GetItems(bibIdCandidate, transactionVolume, Settings.ExactSearch, 2)
 
-                -- Try the next candidate only if Sierra has no items for this one.
-                -- If this bib has items, a match on a different bib would be wrong.
+                -- Try the next candidate only if Sierra has no bib with this number.
+                -- If this bib is real, a match on a different bib would be wrong.
                 if itemCount > 0 then
+                    break
+                end
+
+                if bibIdCandidates[i_candidate + 1] and sierraApi:BibExists(bibIdCandidate) then
+                    Log:InfoFormat("Transaction {0}: bib {1} exists in Sierra but has no items. The addon will not try BibID {2}.",
+                        tn, bibIdCandidate, bibIdCandidates[i_candidate + 1])
                     break
                 end
             end
@@ -1098,9 +1141,9 @@ function GetBibIdCandidates(rawBibId)
         without the check digit.
 
         If the value ends in a valid check digit, the first candidate
-        keeps every digit and the second drops the last one. A real
-        record number whose last digit only looks like a check digit
-        is then searched as it is first.
+        keeps every digit and the second drops the last one.
+        HandleRequests tries the second only if the first is not
+        a real bib.
     ]]
 
     local value = Utility.Trim(rawBibId):lower()
